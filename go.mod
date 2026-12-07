@@ -8,7 +8,7 @@ require (
 	github.com/go-jose/go-jose/v3 v3.0.5
 	github.com/mattn/go-sqlite3 v1.14.53
 	go.step.sm/crypto v0.92.1
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
