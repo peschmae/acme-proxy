@@ -113,10 +113,14 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("configuration: %w", err)
 	}
 
+	// Cancelled on SIGINT/SIGTERM, also while registering the Public Account.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	if publicDirectory == letsEncryptStaging {
 		logger.Warn("using Let's Encrypt STAGING; set ACME_PROXY_PUBLIC_CA_DIRECTORY for publicly trusted certificates")
 	}
-	pub, err := public.New(public.Config{
+	pub, err := public.New(ctx, public.Config{
 		DirectoryURL:    publicDirectory,
 		Contact:         publicContact,
 		AgreeToTOS:      agreeTOS,
@@ -155,8 +159,6 @@ func run(logger *slog.Logger) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	errc := make(chan error, 1)
 	go func() {
 		logger.Info("acme-proxy listening", "addr", listen, "internal_domain", internalDomain,
