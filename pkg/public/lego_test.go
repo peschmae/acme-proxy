@@ -1,12 +1,15 @@
 package public
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	legoacme "github.com/go-acme/lego/v4/acme"
+	legoacme "github.com/go-acme/lego/v5/acme"
 
 	"github.com/peschmae/acme-proxy/pkg/acme"
 )
@@ -69,5 +72,51 @@ func TestUnsupportedDNSProviderIsReported(t *testing.T) {
 	}
 	if len(SupportedDNSProviders()) == 0 {
 		t.Fatal("no DNS providers registered")
+	}
+}
+
+// An account file written by acme-proxy with lego v4 must keep working: same
+// key, same account URL, rewritten in the lego v5 format.
+func TestLegoV4AccountFileIsMigrated(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{DirectoryURL: "https://acme-staging-v02.api.letsencrypt.org/directory", Contact: "ops@example.biz", StateDir: dir}
+
+	fresh, err := loadOrCreateUser(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := map[string]any{
+		"email":     "ops@example.biz",
+		"directory": cfg.DirectoryURL,
+		"key":       fresh.KeyPEM,
+		"registration": map[string]any{
+			"body": map[string]any{"status": "valid", "contact": []string{"mailto:ops@example.biz"}},
+			"uri":  "https://acme-staging-v02.api.letsencrypt.org/acme/acct/123",
+		},
+	}
+	b, _ := json.Marshal(v4)
+	if err := os.WriteFile(fresh.path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := loadOrCreateUser(cfg)
+	if err != nil {
+		t.Fatalf("loading v4 file: %v", err)
+	}
+	if u.Registration == nil || u.Registration.Location != "https://acme-staging-v02.api.letsencrypt.org/acme/acct/123" || u.Registration.Status != "valid" {
+		t.Fatalf("registration not migrated: %+v", u.Registration)
+	}
+	if u.KeyPEM != fresh.KeyPEM {
+		t.Fatal("account key changed during migration")
+	}
+
+	// The file is rewritten in the v5 format and loads again without migrating.
+	raw, _ := os.ReadFile(fresh.path)
+	if !strings.Contains(string(raw), `"accountURL"`) || strings.Contains(string(raw), `"uri"`) {
+		t.Fatalf("file not rewritten in lego v5 format: %s", raw)
+	}
+	again, err := loadOrCreateUser(cfg)
+	if err != nil || again.Registration.Location != u.Registration.Location {
+		t.Fatalf("reloading migrated file: %+v %v", again.Registration, err)
 	}
 }

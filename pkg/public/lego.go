@@ -21,12 +21,12 @@ import (
 	"strings"
 	"time"
 
-	legoacme "github.com/go-acme/lego/v4/acme"
-	"github.com/go-acme/lego/v4/certificate"
-	"github.com/go-acme/lego/v4/challenge/dns01"
-	"github.com/go-acme/lego/v4/lego"
-	legolog "github.com/go-acme/lego/v4/log"
-	"github.com/go-acme/lego/v4/registration"
+	legoacme "github.com/go-acme/lego/v5/acme"
+	"github.com/go-acme/lego/v5/certificate"
+	"github.com/go-acme/lego/v5/challenge/dns01"
+	"github.com/go-acme/lego/v5/lego"
+	legolog "github.com/go-acme/lego/v5/log"
+	"github.com/go-acme/lego/v5/registration"
 
 	"github.com/peschmae/acme-proxy/pkg/acme"
 )
@@ -72,7 +72,7 @@ type Lego struct {
 var _ acme.PublicCA = (*Lego)(nil)
 
 // New loads or registers the Public Account and prepares DNS-01.
-func New(cfg Config) (*Lego, error) {
+func New(ctx context.Context, cfg Config) (*Lego, error) {
 	if cfg.DirectoryURL == "" {
 		return nil, errors.New("public CA directory URL must be set")
 	}
@@ -91,7 +91,7 @@ func New(cfg Config) (*Lego, error) {
 	if len(cfg.Resolvers) == 0 {
 		cfg.Resolvers = DefaultResolvers
 	}
-	legolog.Logger = slog.NewLogLogger(cfg.Logger.With("component", "lego").Handler(), slog.LevelInfo)
+	legolog.SetDefault(cfg.Logger.With("component", "lego"))
 
 	u, err := loadOrCreateUser(cfg)
 	if err != nil {
@@ -109,7 +109,12 @@ func New(cfg Config) (*Lego, error) {
 	if err != nil {
 		return nil, fmt.Errorf("DNS provider %q: %w", cfg.DNSProvider, err)
 	}
-	opts := []dns01.ChallengeOption{dns01.AddRecursiveNameservers(cfg.Resolvers)}
+	// Zone detection (also inside the DNS Providers) and propagation checks
+	// go through lego's default DNS client: point it at public resolvers.
+	dnsOpts := dns01.NewOptions()
+	dnsOpts.RecursiveNameservers = cfg.Resolvers
+	dns01.SetDefaultClient(dns01.NewClient(dnsOpts))
+	var opts []dns01.ChallengeOption
 	if cfg.PropagationWait > 0 {
 		opts = append(opts, dns01.PropagationWait(cfg.PropagationWait, true))
 	}
@@ -118,7 +123,7 @@ func New(cfg Config) (*Lego, error) {
 	}
 
 	if u.Registration == nil {
-		reg, err := client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
+		reg, err := client.Registration.Register(ctx, registration.RegisterOptions{TermsOfServiceAgreed: true})
 		if err != nil {
 			return nil, fmt.Errorf("registering Public Account: %w", err)
 		}
@@ -126,9 +131,9 @@ func New(cfg Config) (*Lego, error) {
 		if err := u.save(); err != nil {
 			return nil, err
 		}
-		cfg.Logger.Info("public account registered", "account", reg.URI, "directory", cfg.DirectoryURL)
+		cfg.Logger.Info("public account registered", "account", reg.Location, "directory", cfg.DirectoryURL)
 	} else {
-		cfg.Logger.Info("public account loaded", "account", u.Registration.URI, "directory", cfg.DirectoryURL)
+		cfg.Logger.Info("public account loaded", "account", u.Registration.Location, "directory", cfg.DirectoryURL)
 	}
 
 	return &Lego{client: client, log: cfg.Logger, sem: make(chan struct{}, 1)}, nil
@@ -148,50 +153,33 @@ func (l *Lego) Issue(ctx context.Context, csrDER []byte, ids []acme.Identifier) 
 		return nil, ctx.Err()
 	}
 
-	type result struct {
-		res *certificate.Resource
-		err error
-	}
-	done := make(chan result, 1)
+	defer func() { <-l.sem }()
+
 	start := time.Now()
 	log.Info("public order started")
-	go func() {
-		// lego has no context support; the semaphore is released only when
-		// it really finishes, even if the caller gave up.
-		defer func() { <-l.sem }()
-		res, err := l.client.Certificate.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true})
-		done <- result{res, err}
-	}()
-
-	select {
-	case <-ctx.Done():
-		log.Warn("gave up waiting for public order", "error", ctx.Err())
-		return nil, ctx.Err()
-	case r := <-done:
-		if r.err != nil {
-			log.Warn("public order failed", "error", r.err, "duration", time.Since(start))
-			return nil, toProblem(r.err)
+	res, err := l.client.Certificate.ObtainForCSR(ctx, certificate.ObtainForCSRRequest{CSR: csr, Bundle: true})
+	if err != nil {
+		log.Warn("public order failed", "error", err, "duration", time.Since(start))
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		log.Info("public order valid", "certificate", r.res.CertStableURL, "duration", time.Since(start))
-		return r.res.Certificate, nil
+		return nil, toProblem(err)
 	}
+	log.Info("public order valid", "certificate", res.CertStableURL, "duration", time.Since(start))
+	return res.Certificate, nil
 }
 
 // Revoke revokes a certificate through the Public Account.
 func (l *Lego) Revoke(ctx context.Context, certDER []byte, reason int) error {
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	r := uint(reason)
-	done := make(chan error, 1)
-	go func() { done <- l.client.Certificate.RevokeWithReason(certPEM, &r) }()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-done:
-		if err != nil {
-			return toProblem(err)
+	if err := l.client.Certificate.RevokeWithReason(ctx, certPEM, &r); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return nil
+		return toProblem(err)
 	}
+	return nil
 }
 
 // toProblem passes a Public CA problem document through unchanged; other
@@ -224,16 +212,47 @@ func values(ids []acme.Identifier) []string {
 
 type user struct {
 	path         string
-	Email        string                 `json:"email"`
-	Directory    string                 `json:"directory"`
-	KeyPEM       string                 `json:"key"`
-	Registration *registration.Resource `json:"registration,omitempty"`
-	key          crypto.PrivateKey
+	Email        string                    `json:"email"`
+	Directory    string                    `json:"directory"`
+	KeyPEM       string                    `json:"key"`
+	Registration *legoacme.ExtendedAccount `json:"registration,omitempty"`
+	key          crypto.Signer
 }
 
-func (u *user) GetEmail() string                        { return u.Email }
-func (u *user) GetRegistration() *registration.Resource { return u.Registration }
-func (u *user) GetPrivateKey() crypto.PrivateKey        { return u.key }
+func (u *user) GetEmail() string                           { return u.Email }
+func (u *user) GetRegistration() *legoacme.ExtendedAccount { return u.Registration }
+func (u *user) GetPrivateKey() crypto.Signer               { return u.key }
+
+// legoV4Registration is how lego v4 (acme-proxy before lego v5) stored the
+// registration: the account object under "body" and its URL under "uri".
+type legoV4Registration struct {
+	Body legoacme.Account `json:"body"`
+	URI  string           `json:"uri"`
+}
+
+// decodeRegistration reads both the lego v5 format and the lego v4 format,
+// reporting whether it had to migrate.
+func decodeRegistration(raw json.RawMessage) (*legoacme.ExtendedAccount, bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false, nil
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, false, err
+	}
+	if _, isV4 := probe["uri"]; isV4 {
+		var old legoV4Registration
+		if err := json.Unmarshal(raw, &old); err != nil {
+			return nil, false, err
+		}
+		return &legoacme.ExtendedAccount{Account: old.Body, Location: old.URI}, true, nil
+	}
+	reg := new(legoacme.ExtendedAccount)
+	if err := json.Unmarshal(raw, reg); err != nil {
+		return nil, false, err
+	}
+	return reg, false, nil
+}
 
 var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9.-]+`)
 
@@ -249,6 +268,9 @@ func accountPath(stateDir, directory string) string {
 }
 
 func loadOrCreateUser(cfg Config) (*user, error) {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating state dir: %w", err)
 	}
@@ -273,17 +295,41 @@ func loadOrCreateUser(cfg Config) (*user, error) {
 		return nil, fmt.Errorf("reading Public Account: %w", err)
 	}
 
-	if err := json.Unmarshal(b, u); err != nil {
+	var stored struct {
+		Email        string          `json:"email"`
+		Directory    string          `json:"directory"`
+		KeyPEM       string          `json:"key"`
+		Registration json.RawMessage `json:"registration"`
+	}
+	if err := json.Unmarshal(b, &stored); err != nil {
 		return nil, fmt.Errorf("parsing Public Account %s: %w", path, err)
 	}
+	reg, migrated, err := decodeRegistration(stored.Registration)
+	if err != nil {
+		return nil, fmt.Errorf("parsing Public Account registration in %s: %w", path, err)
+	}
+	u.Email, u.Directory, u.KeyPEM, u.Registration = stored.Email, stored.Directory, stored.KeyPEM, reg
+
 	block, _ := pem.Decode([]byte(u.KeyPEM))
 	if block == nil {
 		return nil, fmt.Errorf("Public Account %s has no key", path)
 	}
-	if u.key, err = x509.ParsePKCS8PrivateKey(block.Bytes); err != nil {
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
 		return nil, fmt.Errorf("parsing Public Account key: %w", err)
 	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("Public Account key in %s cannot sign", path)
+	}
+	u.key = signer
 	u.Email = cfg.Contact
+	if migrated {
+		if err := u.save(); err != nil {
+			return nil, fmt.Errorf("migrating Public Account %s to the lego v5 format: %w", path, err)
+		}
+		cfg.Logger.Info("migrated Public Account file to the lego v5 format", "path", path)
+	}
 	return u, nil
 }
 

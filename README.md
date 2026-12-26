@@ -59,9 +59,9 @@ Everything is configured with environment variables.
 
 The DNS Provider's credentials are read from the environment variables that [lego documents for that provider](https://go-acme.github.io/lego/dns/), e.g. `CLOUDFLARE_DNS_API_TOKEN` for `cloudflare`.
 
-Supported: `azuredns`, `cloudflare`, `desec`, `digitalocean`, `exec`, `gandiv5`, `gcloud`, `godaddy`, `hetzner`, `httpreq`, `infomaniak`, `inwx`, `ionos`, `linode`, `namecheap`, `netcup`, `ovh`, `pdns`, `porkbun`, `rfc2136`, `route53`.
+Supported: `azuredns`, `cloudflare`, `desec`, `digitalocean`, `dnsupdate`, `exec`, `gandiv5`, `gcloud`, `godaddy`, `hetzner`, `httpreq`, `infomaniak`, `inwx`, `ionos`, `linode`, `namecheap`, `netcup`, `ovh`, `pdns`, `porkbun`, `route53`.
 
-`rfc2136` covers BIND, Knot and PowerDNS through dynamic updates. `exec` and `httpreq` let you plug in anything. To add another lego provider, add one line to `pkg/public/providers.go`.
+`dnsupdate` covers BIND, Knot and PowerDNS through RFC 2136 dynamic updates (`rfc2136` still works as its old name, and so do the `RFC2136_*` variables). `exec` and `httpreq` let you plug in anything. To add another lego provider, add one line to `pkg/public/providers.go`.
 
 ### Example
 
